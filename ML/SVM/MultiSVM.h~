@@ -1,0 +1,11 @@
+#ifndef MULTI_SVM_H
+#define MULTI_SVM_H
+
+typedef struct {
+    int n_classes;
+    const SVMModel* models; // array of n_classes models (One-vs-All)
+} MultiSVM;
+
+int multi_svm_predict(const MultiSVM* msvm, const float* x);
+
+#endif

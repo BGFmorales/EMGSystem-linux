@@ -1,0 +1,127 @@
+#include "SVMLoader.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+float* read_vector_csv(const char* filename, int* length) {
+    FILE* f = fopen(filename, "r");
+    if (!f) return NULL;
+
+    float* buffer = malloc(1024 * sizeof(float)); // up to 1024 elems
+    int count = 0;
+    while (fscanf(f, "%f,", &buffer[count]) == 1) {
+        count++;
+    }
+    fclose(f);
+    *length = count;
+    return buffer;
+}
+
+float* read_matrix_csv(const char* filename, int* rows, int* cols) {
+    FILE* f = fopen(filename, "r");
+    if (!f) return NULL;
+
+    char line[4096];
+    *rows = 0;
+    *cols = 0;
+    float* data = malloc(sizeof(float) * 1024 * 64); // máx 64x1024
+    int idx = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        int col = 0;
+        char* token = strtok(line, ",");
+        while (token) {
+            data[idx++] = strtof(token, NULL);
+            token = strtok(NULL, ",");
+            col++;
+        }
+        if (*cols == 0) *cols = col;
+        (*rows)++;
+    }
+
+    fclose(f);
+    return data;
+}
+
+float read_scalar_csv(const char* filename) {
+    FILE* f = fopen(filename, "r");
+    if (!f) return 0.0f;
+    float val = 0.0f;
+    fscanf(f, "%f", &val);
+    fclose(f);
+    return val;
+}
+
+KernelType read_kernel_type(const char* filename) {
+    FILE* f = fopen(filename, "r");
+    if (!f) return KERNEL_LINEAR;
+
+    char str[16];
+    fscanf(f, "%15s", str);
+    fclose(f);
+
+    if (strcmp(str, "rbf") == 0) return KERNEL_RBF;
+    return KERNEL_LINEAR;
+}
+
+SVMModel load_model_from_csv(const char* base_path, int class_id, int n_features) {
+    char path[256];
+
+    // support vectors
+    snprintf(path, sizeof(path), "%s/support_vectors_class%d.csv", base_path, class_id);
+    int sv_rows = 0, sv_cols = 0;
+    float* sv = read_matrix_csv(path, &sv_rows, &sv_cols);
+
+    // coefficients
+    snprintf(path, sizeof(path), "%s/coefficients_class%d.csv", base_path, class_id);
+    int coef_len = 0;
+    float* coef = read_vector_csv(path, &coef_len);
+
+    // bias
+    snprintf(path, sizeof(path), "%s/bias_class%d.csv", base_path, class_id);
+    float bias = read_scalar_csv(path);
+
+    // kernel
+    snprintf(path, sizeof(path), "%s/kernel_class%d.csv", base_path, class_id);
+    KernelType kernel = read_kernel_type(path);
+
+    // gamma
+    snprintf(path, sizeof(path), "%s/gamma_class%d.csv", base_path, class_id);
+    float gamma = read_scalar_csv(path);
+
+    SVMModel model = {
+        .n_support_vectors = sv_rows,
+        .n_features = sv_cols,
+        .support_vectors = sv,
+        .coefficients = coef,
+        .bias = bias,
+        .kernel = kernel,
+        .gamma = gamma
+    };
+    return model;
+}
+
+MultiSVM load_multisvm_from_csv(const char* meta_path, const char* base_path) {
+    FILE* f = fopen(meta_path, "r");
+    if (!f) {
+        fprintf(stderr, "Error abriendo meta.csv\n");
+        exit(1);
+    }
+
+    int n_classes = 0, n_features = 0;
+    char kernel_str[16];
+    float gamma = 0.0f;
+    fscanf(f, "%d,%d,%15[^,],%f", &n_classes, &n_features, kernel_str, &gamma);
+    fclose(f);
+
+    SVMModel* models = (SVMModel*)malloc(sizeof(SVMModel) * n_classes);
+    for (int i = 0; i < n_classes; i++) {
+        models[i] = load_model_from_csv(base_path, i, n_features);
+    }
+
+    MultiSVM msvm = {
+        .n_classes = n_classes,
+        .models = models
+    };
+    return msvm;
+}
