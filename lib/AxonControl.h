@@ -26,6 +26,11 @@
     axonA.iniciar(4);  axonB.iniciar(2);
     axonA.setPotTodosPorcentaje(10);  axonB.setLedColor(3, 255, 0, 0);
 
+    // Leer los ADC EMG de cada Axon por su propio bus (fd persistente):
+    int v = axonA.leerADC(0x50);           // -1 si falla
+    int canales[Sensores::N_ADC];
+    axonB.leerADCs(canales);               // los 8 de Sensores::ADC_ADDR
+
     TPL0102 pot(0x53);                     // usa el mismo bus abierto con iniciar()
     pot.begin();
     pot.setPercent(TPL0102::POT_A, 40);
@@ -119,6 +124,25 @@ class I2CBus {
     struct i2c_rdwr_ioctl_data d;
     d.msgs  = msgs;
     d.nmsgs = 2;
+    if (ioctl(fd_, I2C_RDWR, &d) < 0) { err_ = errno; return false; }
+    err_ = 0;
+    return true;
+  }
+
+  // Lee len bytes de addr en UNA sola ioctl (I2C_RDWR), sin tocar la dirección
+  // seleccionada con I2C_SLAVE. Es lo más rápido cuando se alternan muchas
+  // direcciones en cada muestra (los 8 ADC EMG): no hay open/close ni select.
+  bool readFrom(uint8_t addr, uint8_t* data, size_t len) {
+    if (fd_ < 0) { err_ = EBADF; return false; }
+    struct i2c_msg msg;
+    std::memset(&msg, 0, sizeof(msg));
+    msg.addr  = addr;
+    msg.flags = I2C_M_RD;
+    msg.len   = (uint16_t)len;
+    msg.buf   = data;
+    struct i2c_rdwr_ioctl_data d;
+    d.msgs  = &msg;
+    d.nmsgs = 1;
     if (ioctl(fd_, I2C_RDWR, &d) < 0) { err_ = errno; return false; }
     err_ = 0;
     return true;
@@ -383,6 +407,16 @@ inline const char* errorTexto(uint8_t err) {
   }
 }
 
+// ─── ADC EMG ────────────────────────────────────────────────────────────
+// Direcciones de los 8 ADC de un Axon (iguales en todos los Axon; cada uno va en su bus)
+constexpr uint8_t N_ADC = 8;
+constexpr uint8_t ADC_ADDR[N_ADC] = { 0x50, 0x51, 0x52, 0x54, 0x55, 0x56, 0x58, 0x59 };
+
+// Mismo decodificado que EMGSystem::sensorDataRead()
+inline int decodificarADC(const uint8_t d[2]) {
+  return ((d[0] & 0x0F) << 6) | ((d[1] & 0xFC) >> 2);
+}
+
 inline uint8_t porcentajeAValor(float porcentaje) {
   if (porcentaje < 0)   porcentaje = 0;
   if (porcentaje > 100) porcentaje = 100;
@@ -397,9 +431,9 @@ namespace Axon {
 // Cada Device lleva su propia lista de sensores presentes y su caché de potenciómetros.
 class Device {
  public:
-  Device() : own_(), bus_(own_), busNum_(-1) { reiniciarEstado(); }
+  Device() : own_(), bus_(own_), busNum_(-1), erroresADC_(0) { reiniciarEstado(); }
   // Usa un bus ya existente (p. ej. Axon::bus()) en vez de uno propio
-  explicit Device(I2CBus& shared) : own_(), bus_(shared), busNum_(-1) { reiniciarEstado(); }
+  explicit Device(I2CBus& shared) : own_(), bus_(shared), busNum_(-1), erroresADC_(0) { reiniciarEstado(); }
   Device(const Device&) = delete;
   Device& operator=(const Device&) = delete;
 
@@ -520,6 +554,34 @@ class Device {
     }
   }
 
+  // ─── Lectura de los ADC EMG (en el bus de ESTE Axon) ──────────────────
+  // Devuelve el valor del ADC en 'addr' o -1 si falla (igual que EMGSystem).
+  // Usa el fd que ya está abierto: no abre/cierra /dev/i2c-N en cada muestra.
+  int leerADC(uint8_t addr) {
+    uint8_t d[2] = { 0, 0 };
+    if (!bus_.readFrom(addr, d, 2)) { erroresADC_++; return -1; }
+    return Sensores::decodificarADC(d);
+  }
+
+  // Lee n ADC seguidos en out[0..n-1] (por defecto los 8 de Sensores::ADC_ADDR).
+  // Devuelve cuántas lecturas salieron bien; las fallidas quedan en -1.
+  uint8_t leerADCs(int* out, const uint8_t* addrs = Sensores::ADC_ADDR,
+                   uint8_t n = Sensores::N_ADC) {
+    uint8_t ok = 0;
+    for (uint8_t i = 0; i < n; i++) {
+      out[i] = leerADC(addrs[i]);
+      if (out[i] >= 0) ok++;
+    }
+    return ok;
+  }
+
+  // Lecturas de ADC fallidas desde la última vez que se puso a cero
+  uint32_t erroresADC(bool reiniciar = false) {
+    uint32_t e = erroresADC_;
+    if (reiniciar) erroresADC_ = 0;
+    return e;
+  }
+
   // ─── ID y reset ───────────────────────────────────────────────────────
   // Cambia el ID de un sensor. Bloquea ~300 ms (no usar con el muestreo activo).
   bool cambiarId(uint8_t actual, uint8_t nuevo) {
@@ -564,6 +626,7 @@ class Device {
   int     busNum_;
   bool    presentes_[Sensores::N_IDS];
   uint8_t potCache_[Sensores::N_IDS];
+  uint32_t erroresADC_;
 };
 
 }  // namespace Axon
@@ -597,6 +660,8 @@ inline bool setLedColor(uint8_t id, uint8_t r, uint8_t g, uint8_t b) { return di
 inline bool setLedOn(uint8_t id, bool on)                { return dispositivo().setLedOn(id, on); }
 inline bool setLedBrightness(uint8_t id, uint8_t v)      { return dispositivo().setLedBrightness(id, v); }
 inline void identificar()                                { dispositivo().identificar(); }
+
+inline int  leerADC(uint8_t addr)                        { return dispositivo().leerADC(addr); }
 
 inline bool cambiarId(uint8_t actual, uint8_t nuevo)     { return dispositivo().cambiarId(actual, nuevo); }
 inline bool factoryReset(uint8_t id)                     { return dispositivo().factoryReset(id); }

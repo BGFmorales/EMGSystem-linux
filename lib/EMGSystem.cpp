@@ -1,7 +1,7 @@
 #include "EMGSystem.h"
 
 // Constructor principal
-EMGSystem::EMGSystem(uint8_t address) : deviceAddress(address) {
+EMGSystem::EMGSystem(uint8_t address, int bus) : deviceAddress(address), busNum(bus) {
     // Los filtros se inicializan automáticamente
 }
 
@@ -535,7 +535,14 @@ int EMGSystem::sensorDataRead() {
     int file;
     uint8_t data[2] = {0, 0};
 
-    if ((file = open(I2C_DEVICE, O_RDWR)) < 0) {
+    char path[32];
+    if (busNum < 0) {
+        snprintf(path, sizeof(path), "%s", I2C_DEVICE);
+    } else {
+        snprintf(path, sizeof(path), "/dev/i2c-%d", busNum);
+    }
+
+    if ((file = open(path, O_RDWR)) < 0) {
         perror("No se pudo abrir el dispositivo I2C");
         return -1;
     }

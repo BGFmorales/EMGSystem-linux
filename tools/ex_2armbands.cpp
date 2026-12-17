@@ -35,8 +35,7 @@ static const AxonConfig AXONES[] = {
   { "Axon B", 2, 50044 },
 };
 
-// Direcciones de los 8 ADC de cada Axon (son las mismas en los dos)
-static const uint8_t ADC_ADDR[N_EMG] = { 0x50, 0x51, 0x52, 0x54, 0x55, 0x56, 0x58, 0x59 };
+static_assert(N_EMG == Sensores::N_ADC, "N_EMG debe coincidir con Sensores::N_ADC");
 
 #if USE_INT16
 typedef int16_t sample_t;
@@ -63,101 +62,150 @@ static_assert(sizeof(WindowPacket) <= 1472, "paquete > 1472 bytes: baja N_WIN");
 static std::atomic<bool> g_run(true);
 static void onSignal(int) { g_run = false; }
 
-// Un hilo por Axon: configura sus sensores, lee sus 8 canales a SR Hz y los envía.
+// Espera `segundos` revisando g_run cada 100 ms (systemctl stop responde al instante).
+static void esperar(double segundos) {
+  auto fin = std::chrono::steady_clock::now() +
+             std::chrono::milliseconds((int)(segundos * 1000));
+  while (g_run && std::chrono::steady_clock::now() < fin)
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+// Un hilo por Axon. Cada hilo tiene su propio Axon::Device, es decir su propio
+// fd de /dev/i2c-N: sirve para configurar los sensores y para leer los 8 ADC.
+// Los dos Axon usan las mismas direcciones, pero al ir en buses distintos no se
+// pisan.
+//
+// Robustez: si el bus todavía no existe (al arrancar, /dev/i2c-N puede aparecer
+// unos segundos tarde), si no responde ningún sensor, si salta una excepción o
+// si todas las lecturas fallan durante 5 s, el hilo NO se rinde: espera y
+// vuelve a inicializar el Axon. Así un Axon que tarda en estar listo empieza a
+// transmitir en cuanto lo está, sin reiniciar el servicio.
 static void axonWorker(AxonConfig cfg) {
-  try {
-    // 1) Control de sensores de ESTE Axon (LEDs y potenciómetro), solo al arrancar
-    {
-      Axon::Device ctl;
-      if (ctl.iniciar(cfg.i2cBus)) {
-        ctl.buscar();
-        for (uint8_t id = 0; id < Sensores::N_IDS; id++) {
-          if (ctl.estaPresente(id)) {
-            ctl.setLedColor(id, 0, id * 10, 255);
-            ctl.setLedOn(id, true);
+  const double REINTENTO_S = 2.0;
+  uint32_t counter = 0;     // se conserva entre reintentos: el puente ve un hueco,
+                            // no un reinicio del contador
+  int intento = 0;
+
+  while (g_run) {
+    int sock = -1;
+    try {
+      intento++;
+      Axon::Device axon;
+      if (!axon.iniciar(cfg.i2cBus)) {
+        // Solo se registra el 1.º intento y luego cada 30, para no llenar el log.
+        if (intento == 1 || intento % 30 == 0)
+          fprintf(stderr, "[%s] no se pudo abrir i2c-%d (intento %d): reintentando cada %.0f s\n",
+                  cfg.nombre, cfg.i2cBus, intento, REINTENTO_S);
+        esperar(REINTENTO_S);
+        continue;
+      }
+
+      // 1) Configuración de los sensores de ESTE Axon (LEDs y potenciómetro)
+      axon.buscar();
+      int presentes = 0;
+      for (uint8_t id = 0; id < Sensores::N_IDS; id++) {
+        if (axon.estaPresente(id)) {
+          presentes++;
+          axon.setLedColor(id, 0, id * 10, 255);
+          axon.setLedOn(id, true);
+        }
+      }
+      if (presentes == 0) {
+        if (intento == 1 || intento % 30 == 0)
+          fprintf(stderr, "[%s] i2c-%d abierto pero sin sensores (intento %d): reintentando\n",
+                  cfg.nombre, cfg.i2cBus, intento);
+        esperar(REINTENTO_S);
+        continue;
+      }
+      axon.setPotTodosPorcentaje(10);
+      if (intento > 1)
+        printf("[%s] listo tras %d intentos (%d sensores)\n", cfg.nombre, intento, presentes);
+      intento = 0;
+
+      // 2) Socket propio y destino propio
+      sock = socket(AF_INET, SOCK_DGRAM, 0);
+      if (sock < 0) {
+        perror("Error al crear socket UDP");
+        esperar(REINTENTO_S);
+        continue;
+      }
+      sockaddr_in server_addr{};
+      server_addr.sin_family = AF_INET;
+      server_addr.sin_port = htons(cfg.udpPort);
+      inet_pton(AF_INET, UDP_IP, &server_addr.sin_addr);
+
+      WindowPacket pkt;
+      std::memset(&pkt, 0, sizeof(pkt));
+      uint32_t sent = 0, failed = 0;
+      uint32_t lecturas = 0, lecturasMalas = 0;   // para detectar un Axon caído
+      int canales[N_EMG];
+
+      const auto period = std::chrono::microseconds(1000000 / SR);
+      auto next = std::chrono::steady_clock::now();
+      auto lastStats = next;
+      bool reiniciar = false;
+
+      printf("[%s] i2c-%d -> %s:%d | %d canales, %d Hz, %d muestras/paquete (%zu bytes)\n",
+             cfg.nombre, cfg.i2cBus, UDP_IP, cfg.udpPort, N_EMG, SR, N_WIN, sizeof(WindowPacket));
+      fflush(stdout);
+
+      while (g_run && !reiniciar) {
+        for (int s = 0; s < N_WIN && g_run; s++) {
+          // 3) Lectura de los 8 ADC por el bus de este Axon (-1 si alguno falla)
+          axon.leerADCs(canales);
+          bool todoMal = true;
+          for (int j = 0; j < N_EMG; j++) {
+            if (canales[j] != -1) todoMal = false;
+#if USE_INT16
+            pkt.data[s * N_EMG + j] = (int16_t)canales[j];   // ADC: 0..1023, o -1
+#else
+            pkt.data[s * N_EMG + j] = (float)canales[j];
+#endif
+          }
+          lecturas++;
+          if (todoMal) lecturasMalas++;
+
+          next += period;
+          auto now = std::chrono::steady_clock::now();
+          if (now - next > period * 10) {
+            next = now;                       // atraso enorme: no recuperar de golpe
+          } else {
+            std::this_thread::sleep_until(next);
           }
         }
-        ctl.setPotTodosPorcentaje(10);
-      } else {
-        fprintf(stderr, "[%s] no se pudo abrir i2c-%d para configurar los sensores\n",
-                cfg.nombre, cfg.i2cBus);
-      }
-    }
+        if (!g_run) break;
 
-    // 2) Lectura de los 8 ADC de este Axon, en su bus
-    const int b = cfg.i2cBus;
-    EMGSystem EMG[N_EMG] = {
-      EMGSystem(ADC_ADDR[0], b), EMGSystem(ADC_ADDR[1], b),
-      EMGSystem(ADC_ADDR[2], b), EMGSystem(ADC_ADDR[3], b),
-      EMGSystem(ADC_ADDR[4], b), EMGSystem(ADC_ADDR[5], b),
-      EMGSystem(ADC_ADDR[6], b), EMGSystem(ADC_ADDR[7], b),
-    };
+        pkt.hdr.counter   = counter++;        // avanza aunque el envío falle
+        pkt.hdr.nChannels = (uint16_t)(N_EMG | FLAG_INT16);
+        pkt.hdr.nSamples  = (uint16_t)N_WIN;
 
-    // 3) Socket propio y destino propio
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) {
-      perror("Error al crear socket UDP");
-      return;
-    }
-    sockaddr_in server_addr{};
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_port = htons(cfg.udpPort);
-    inet_pton(AF_INET, UDP_IP, &server_addr.sin_addr);
+        ssize_t r = sendto(sock, &pkt, sizeof(pkt), 0,
+                           (sockaddr*)&server_addr, sizeof(server_addr));
+        if (r == (ssize_t)sizeof(pkt)) sent++; else failed++;
 
-    WindowPacket pkt;
-    uint32_t counter = 0;
-    uint32_t sent = 0, failed = 0;
-
-    const auto period = std::chrono::microseconds(1000000 / SR);
-    auto next = std::chrono::steady_clock::now();
-    auto lastStats = next;
-
-    printf("[%s] i2c-%d -> %s:%d | %d canales, %d Hz, %d muestras/paquete (%zu bytes)\n",
-           cfg.nombre, cfg.i2cBus, UDP_IP, cfg.udpPort, N_EMG, SR, N_WIN, sizeof(WindowPacket));
-
-    while (g_run) {
-      for (int s = 0; s < N_WIN && g_run; s++) {
-        for (int j = 0; j < N_EMG; j++) {
-#if USE_INT16
-          int32_t raw = (int32_t)EMG[j].sensorDataRead();   // ADC 12 bits: 0..4095
-          if (raw < -32768) raw = -32768;
-          if (raw >  32767) raw =  32767;
-          pkt.data[s * N_EMG + j] = (int16_t)raw;
-#else
-          pkt.data[s * N_EMG + j] = (float)EMG[j].sensorDataRead();
-#endif
-        }
-
-        next += period;
         auto now = std::chrono::steady_clock::now();
-        if (now - next > period * 10) {
-          next = now;                       // atraso enorme: no recuperar de golpe
-        } else {
-          std::this_thread::sleep_until(next);
+        if (now - lastStats >= std::chrono::seconds(5)) {
+          lastStats = now;
+          printf("[%s] [stats] enviados=%u fallos=%u errores_adc=%u\n",
+                 cfg.nombre, sent, failed, axon.erroresADC(true));
+          fflush(stdout);
+          // 5 s con TODAS las lecturas fallidas: el Axon se cayó (cable, bus).
+          if (lecturas > 0 && lecturasMalas == lecturas) {
+            fprintf(stderr, "[%s] todas las lecturas fallan desde hace 5 s: reinicializando i2c-%d\n",
+                    cfg.nombre, cfg.i2cBus);
+            reiniciar = true;
+          }
+          sent = failed = 0;
+          lecturas = lecturasMalas = 0;
         }
       }
-      if (!g_run) break;
-
-      pkt.hdr.counter   = counter++;        // avanza aunque el envío falle
-      pkt.hdr.nChannels = (uint16_t)(N_EMG | FLAG_INT16);
-      pkt.hdr.nSamples  = (uint16_t)N_WIN;
-
-      ssize_t r = sendto(sock, &pkt, sizeof(pkt), 0,
-                         (sockaddr*)&server_addr, sizeof(server_addr));
-      if (r == (ssize_t)sizeof(pkt)) sent++; else failed++;
-
-      auto now = std::chrono::steady_clock::now();
-      if (now - lastStats >= std::chrono::seconds(5)) {
-        lastStats = now;
-        printf("[%s] [stats] enviados=%u fallos=%u\n", cfg.nombre, sent, failed);
-        fflush(stdout);
-        sent = failed = 0;
-      }
     }
-    close(sock);
-  }
-  catch (const std::exception& e) {
-    fprintf(stderr, "[%s] Error: %s\n", cfg.nombre, e.what());
+    catch (const std::exception& e) {
+      fprintf(stderr, "[%s] Error: %s (reintentando en %.0f s)\n",
+              cfg.nombre, e.what(), REINTENTO_S);
+    }
+    if (sock >= 0) close(sock);
+    if (g_run) esperar(REINTENTO_S);
   }
 }
 

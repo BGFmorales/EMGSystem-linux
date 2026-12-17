@@ -26,10 +26,12 @@
 class EMGSystem {
 private:
     uint8_t deviceAddress;
-    
+    int busNum;            // -1 = usar I2C_DEVICE (comportamiento original)
+
 public:
-    // Constructor
-    EMGSystem(uint8_t address);
+    // Constructor. bus = número de /dev/i2c-N; si se omite se usa I2C_DEVICE
+    // (/dev/i2c-2), exactamente como antes.
+    EMGSystem(uint8_t address, int bus = -1);
     
     // Clase interna para filtro Butterworth
     class ButterworthFilter {
@@ -177,6 +179,8 @@ public:
     // Configuración del dispositivo
     void setAddress(uint8_t address) { deviceAddress = address; }
     uint8_t getAddress() const { return deviceAddress; }
+    void setBus(int bus) { busNum = bus; }
+    int getBus() const { return busNum; }
     
     // Utilidades para debugging
     void printStatus() const;
