@@ -560,6 +560,11 @@ int EMGSystem::sensorDataRead() {
     }
 
     close(file);
+    
+    // 12 bits
+    return ((data[0] & 0x0F) * 256) + data[1];
+    // 10 bits
     return ((data[0] & 0x0F) << 6) | ((data[1] & 0xFC) >> 2);
+
 }
 
